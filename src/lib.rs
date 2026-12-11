@@ -12,7 +12,7 @@ pub use crate::component::CompInfoExt;
 pub use crate::compress::Compress;
 pub use crate::compress::ScanMode;
 pub use crate::decompress::{DctMethod, Format};
-pub use crate::decompress::{Decompress, ALL_MARKERS, NO_MARKERS};
+pub use crate::decompress::{Decompress, DecompressBuilder, ALL_MARKERS, NO_MARKERS};
 pub use crate::density::{PixelDensity, PixelDensityUnit};
 use crate::ffi::boolean;
 use crate::ffi::jpeg_common_struct;
@@ -41,6 +41,7 @@ mod marker;
 /// Quantization table presets from MozJPEG
 pub mod qtable;
 mod readsrc;
+pub mod region;
 mod writedst;
 
 #[test]

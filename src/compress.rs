@@ -35,12 +35,51 @@ pub const MAX_COMPONENTS: usize = 4;
 ///
 /// Wrapper for `jpeg_compress_struct`
 pub struct Compress {
-    cinfo: jpeg_compress_struct,
+    cinfo: CompressStruct,
 
     /// It's `Box<ErrorMgr>`, but `cinfo` references `own_err`,
     /// so I need talismans to ward off nasal demons haunting self-referential structs
     own_err: *mut ErrorMgr,
     _it_is_self_referential: PhantomPinned,
+}
+
+/// The `jpeg_compress_struct` on the heap, owned.
+///
+/// It needs a stable address: libjpeg keeps pointers to it, e.g. the progressive entropy encoder
+/// in its state from `jpeg_start_compress` on, while `Compress` is moved around.
+/// It's a raw pointer rather than a `Box`, because a `Box` would claim exclusive access.
+struct CompressStruct(ptr::NonNull<jpeg_compress_struct>);
+
+impl CompressStruct {
+    fn new_zeroed() -> Self {
+        // SAFETY: an all-zero `jpeg_compress_struct` is valid (null pointers, no callbacks),
+        // and is what libjpeg's `jpeg_CreateCompress` expects.
+        Self(ptr::NonNull::from(Box::leak(Box::new(unsafe { mem::zeroed::<jpeg_compress_struct>() }))))
+    }
+}
+
+impl std::ops::Deref for CompressStruct {
+    type Target = jpeg_compress_struct;
+
+    #[inline]
+    fn deref(&self) -> &jpeg_compress_struct {
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl std::ops::DerefMut for CompressStruct {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut jpeg_compress_struct {
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for CompressStruct {
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.0.as_ptr()));
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -81,14 +120,14 @@ impl Compress {
     pub fn new_err(err: Box<ErrorMgr>, color_space: ColorSpace) -> Self {
         unsafe {
             let mut newself = Self {
-                cinfo: mem::zeroed(),
+                cinfo: CompressStruct::new_zeroed(),
                 own_err: Box::into_raw(err),
                 _it_is_self_referential: PhantomPinned,
             };
             newself.cinfo.common.err = addr_of_mut!(*newself.own_err);
 
-            let s = mem::size_of_val(&newself.cinfo);
-            ffi::jpeg_CreateCompress(&mut newself.cinfo, JPEG_LIB_VERSION, s);
+            let s = mem::size_of::<jpeg_compress_struct>();
+            ffi::jpeg_CreateCompress(&mut *newself.cinfo, JPEG_LIB_VERSION, s);
 
             newself.cinfo.in_color_space = color_space;
             newself.cinfo.input_components = color_space.num_components() as c_int;
@@ -367,6 +406,38 @@ impl Compress {
         self.cinfo.smoothing_factor = c_int::from(smoothing_factor);
     }
 
+    /// Writes a restart marker after every `mcus` MCUs (0: none), so that the entropy-coded
+    /// segments between them can be decoded independently, e.g. to decode a region of the image
+    /// without the data around it, see [`crate::region`].
+    ///
+    /// Overrides `set_restart_in_rows`. The defaults reset it, so set it after them.
+    ///
+    /// An MCU is 8×8 pixels for grayscale and 4:4:4 images, 16×8 for 4:2:2, and 16×16 for 4:2:0,
+    /// the default for color images. For [`crate::region`] the interval must divide the number of
+    /// MCUs per row, `ceil(width / mcu_width)`, and the image must be baseline (e.g. after
+    /// `set_fastest_defaults`), not progressive like with the default profile. For example, a
+    /// 4000 px wide 4:2:0 image has 250 MCUs per row; an interval of 25 gives segments of
+    /// 400×16 pixels:
+    ///
+    /// ```rust
+    /// let mut comp = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_RGB);
+    /// comp.set_fastest_defaults();
+    /// comp.set_size(4000, 3000);
+    /// comp.set_restart_interval(25);
+    /// ```
+    pub fn set_restart_interval(&mut self, mcus: u16) {
+        self.cinfo.restart_interval = c_uint::from(mcus);
+        self.cinfo.restart_in_rows = 0;
+    }
+
+    /// Writes a restart marker after every `rows` MCU rows (0: none).
+    ///
+    /// Overrides `set_restart_interval`. The defaults reset it, so set it after them.
+    pub fn set_restart_in_rows(&mut self, rows: u16) {
+        self.cinfo.restart_in_rows = c_int::from(rows);
+        self.cinfo.restart_interval = 0;
+    }
+
     /// Set to `false` to make files larger for no reason
     pub fn set_optimize_coding(&mut self, opt: bool) {
         self.cinfo.optimize_coding = boolean::from(opt);
@@ -487,7 +558,8 @@ impl Drop for Compress {
         unsafe {
             self.cinfo.dest = ptr::null_mut();
             ffi::jpeg_destroy_compress(&mut self.cinfo);
-            // ErrorMgr is destroyed after cinfo can no longer reference it
+            // ErrorMgr is destroyed after cinfo can no longer reference it.
+            // The memory of cinfo itself is freed after this, when the field is dropped.
             let _ = Box::from_raw(self.own_err);
         }
     }

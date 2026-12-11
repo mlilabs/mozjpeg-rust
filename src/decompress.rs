@@ -536,6 +536,37 @@ impl<R> DecompressStarted<R> {
         self.dec.cinfo.output_width as usize
     }
 
+    /// Decodes only the columns `x..x + width` of the scanlines (in output pixels). libjpeg widens
+    /// the range to whole iMCU columns; returns the resulting offset, and `width()` is then the
+    /// resulting width. The rows are still entropy-decoded in full width. With fancy upsampling of
+    /// subsampled chroma the first and last column can differ slightly from a full decode.
+    ///
+    /// To decode a region without reading the data around it, see [`crate::region`].
+    ///
+    /// Panics if scanlines have been read already or the range is empty or outside the image.
+    #[track_caller]
+    pub fn crop_scanline(&mut self, x: usize, width: usize) -> usize {
+        assert_eq!(self.dec.cinfo.output_scanline, 0, "crop_scanline after reading scanlines");
+        assert!(width > 0 && x + width <= self.width(), "crop range {x}+{width} outside of width {}", self.width());
+        let mut xoffset = x as ffi::JDIMENSION;
+        let mut cropped_width = width as ffi::JDIMENSION;
+        unsafe {
+            ffi::jpeg_crop_scanline(&mut self.dec.cinfo, &mut xoffset, &mut cropped_width);
+        }
+        debug_assert_eq!(cropped_width as usize, self.width());
+        xoffset as usize
+    }
+
+    /// Skips `lines` scanlines without producing their pixels (they are still entropy-decoded);
+    /// returns the number of lines skipped, fewer at the end of the image.
+    ///
+    /// Use it also to skip the rest of the image before `finish`, which requires all scanlines
+    /// to be read or skipped. To decode a region without reading the data around it, see
+    /// [`crate::region`].
+    pub fn skip_scanlines(&mut self, lines: usize) -> usize {
+        unsafe { ffi::jpeg_skip_scanlines(&mut self.dec.cinfo, lines as ffi::JDIMENSION) as usize }
+    }
+
     #[must_use]
     pub fn height(&self) -> usize {
         self.dec.cinfo.output_height as usize
